@@ -3,6 +3,8 @@ import { createPublicClient, http, type Address, type Hex } from "viem";
 import { base, baseSepolia, celo } from "viem/chains";
 import { adminAuth, adminDb } from "@/app/lib/firebaseAdmin";
 import { checkWalletAccess } from "@/app/lib/accessControl";
+import { clientIp, rateLimited } from "@/app/lib/rateLimit";
+import { isSignInSite } from "@/app/lib/signInMessage";
 
 export const runtime = "nodejs";
 
@@ -29,7 +31,28 @@ async function verifySignature(input: {
   return false;
 }
 
+/**
+ * Take a nonce out of use and return the message issued with it, or null when
+ * it cannot be used. In a transaction, so of several requests with the same
+ * nonce only one goes on.
+ */
+async function claimMessage(address: string, nonce: string): Promise<string | null> {
+  const db = adminDb();
+  const ref = db.doc(`auth_nonces/${address}/nonces/${nonce}`);
+  return db.runTransaction(async (tx) => {
+    const issued = (await tx.get(ref)).data();
+    if (!issued || issued.consumed || !isSignInSite(issued.site)) return null;
+    if (!(Date.parse(issued.expiresAt) > Date.now())) return null;
+    tx.update(ref, { consumed: true, consumedAt: new Date().toISOString() });
+    return issued.message as string;
+  });
+}
+
 export async function POST(req: NextRequest) {
+  if (rateLimited(`signin:${clientIp(req)}`, 30, 60_000)) {
+    return NextResponse.json({ error: "Too many attempts. Try again in a minute." }, { status: 429 });
+  }
+
   const body = (await req.json().catch(() => null)) as {
     address?: string;
     nonce?: string;
@@ -40,23 +63,21 @@ export async function POST(req: NextRequest) {
   const nonce = body?.nonce ?? "";
   const signature = body?.signature ?? "";
 
-  if (!/^0x[a-f0-9]{40}$/.test(address) || !nonce || !/^0x[a-fA-F0-9]+$/.test(signature)) {
+  if (!/^0x[a-f0-9]{40}$/.test(address) || !/^[a-f0-9]{32}$/.test(nonce) || !/^0x[a-fA-F0-9]+$/.test(signature)) {
     return NextResponse.json({ error: "Invalid request." }, { status: 400 });
   }
 
-  const nonceRef = adminDb().doc(`auth_nonces/${address}/nonces/${nonce}`);
-  const snap = await nonceRef.get();
-  if (!snap.exists) return NextResponse.json({ error: "Unknown nonce." }, { status: 400 });
-
-  const data = snap.data() as { message: string; expiresAt: string; consumed?: boolean };
-  if (data.consumed) return NextResponse.json({ error: "Nonce already used." }, { status: 400 });
-  if (new Date(data.expiresAt).getTime() < Date.now()) {
-    return NextResponse.json({ error: "Nonce expired, try again." }, { status: 400 });
+  const message = await claimMessage(address, nonce);
+  if (!message) {
+    return NextResponse.json(
+      { error: "This sign-in message was already used or has expired. Please sign in again." },
+      { status: 400 },
+    );
   }
 
   const ok = await verifySignature({
     address: address as Address,
-    message: data.message,
+    message,
     signature: signature as Hex,
   });
   if (!ok) return NextResponse.json({ error: "Signature verification failed." }, { status: 401 });
@@ -66,7 +87,6 @@ export async function POST(req: NextRequest) {
   }
 
   const token = await adminAuth().createCustomToken(address, { walletAddress: address });
-  await nonceRef.set({ consumed: true, consumedAt: new Date().toISOString() }, { merge: true });
 
   return NextResponse.json({ token });
 }
