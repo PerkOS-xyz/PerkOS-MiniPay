@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createPublicClient, http, type Address, type Hex } from "viem";
-import { base, baseSepolia, celo } from "viem/chains";
+import { base } from "viem/chains";
 import { adminAuth, adminDb } from "@/app/lib/firebaseAdmin";
 import { checkWalletAccess } from "@/app/lib/accessControl";
 import { clientIp, rateLimited } from "@/app/lib/rateLimit";
@@ -8,28 +8,11 @@ import { isSignInSite } from "@/app/lib/signInMessage";
 
 export const runtime = "nodejs";
 
-// Verify against Celo first (MiniPay), then Base for cross-app smart wallets. viem's verifyMessage
-// covers both plain EOAs (EIP-191) and ERC-1271 smart-contract wallets per chain.
-const clients = [
-  createPublicClient({ chain: celo, transport: http() }),
-  createPublicClient({ chain: base, transport: http() }),
-  createPublicClient({ chain: baseSepolia, transport: http() }),
-];
-
-async function verifySignature(input: {
-  address: Address;
-  message: string;
-  signature: Hex;
-}): Promise<boolean> {
-  for (const client of clients) {
-    try {
-      if (await client.verifyMessage(input)) return true;
-    } catch {
-      // try the next chain
-    }
-  }
-  return false;
-}
+// A wallet with its own key (every MiniPay wallet) needs no network. A contract
+// wallet answers for itself, on Base only: on another network the same address
+// can be someone else's, or still obey a key its owner removed.
+// ccipRead off: a contract must not choose which address this server calls.
+const baseClient = createPublicClient({ chain: base, transport: http(), ccipRead: false });
 
 /**
  * Take a nonce out of use and return the message issued with it, or null when
@@ -75,11 +58,9 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const ok = await verifySignature({
-    address: address as Address,
-    message,
-    signature: signature as Hex,
-  });
+  const ok = await baseClient
+    .verifyMessage({ address: address as Address, message, signature: signature as Hex })
+    .catch(() => false);
   if (!ok) return NextResponse.json({ error: "Signature verification failed." }, { status: 401 });
 
   if (!(await checkWalletAccess(address))) {

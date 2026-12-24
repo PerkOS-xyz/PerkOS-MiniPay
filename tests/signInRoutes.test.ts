@@ -1,5 +1,7 @@
+// @vitest-environment node
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { concat, encodeAbiParameters, encodeErrorResult, numberToHex, parseAbi, parseAbiParameters, size, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { parseSiweMessage } from "viem/siwe";
 
@@ -35,11 +37,6 @@ vi.mock("../app/lib/firebaseAdmin", () => {
   };
 });
 vi.mock("../app/lib/accessControl", () => ({ checkWalletAccess }));
-// A plain key needs no network: check the signature for real, without asking a node.
-vi.mock("viem", async (original) => {
-  const viem = await original<typeof import("viem")>();
-  return { ...viem, createPublicClient: () => ({ verifyMessage: viem.verifyMessage }) };
-});
 
 import { GET as nonceRoute } from "../app/api/auth/nonce/route";
 import { POST as signInRoute } from "../app/api/auth/wallet-signin/route";
@@ -47,6 +44,22 @@ import { POST as signInRoute } from "../app/api/auth/wallet-signin/route";
 const account = privateKeyToAccount(generatePrivateKey());
 const address = account.address.toLowerCase();
 let caller = 0;
+
+const yes = numberToHex(1, { size: 32 });
+const no = numberToHex(0, { size: 32 });
+const reverted = (data: Hex = "0x") => ({ error: { code: 3, message: "execution reverted", data } });
+
+/** What Base's node answers. */
+let onBase: (method: string) => { result: Hex } | ReturnType<typeof reverted>;
+/** Every address the server called. Any other than Base's node says yes. */
+const called = new Set<string>();
+
+vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+  called.add(new URL(url).origin);
+  const { id, method } = JSON.parse(String(init.body ?? "{}"));
+  return Response.json({ jsonrpc: "2.0", id, ...(url.startsWith("https://mainnet.base.org") ? onBase(method) : { result: yes }) });
+});
+
 /** One person, over a new connection each time: the proxy sends the port too. */
 const from = () => ({ "x-forwarded-for": `10.0.0.${caller}:${40_000 + Math.floor(Math.random() * 20_000)}` });
 
@@ -81,6 +94,8 @@ beforeEach(() => {
   docs.clear();
   createCustomToken.mockClear();
   checkWalletAccess.mockResolvedValue(true);
+  onBase = () => reverted();
+  called.clear();
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -145,6 +160,38 @@ describe("signing in", () => {
     checkWalletAccess.mockResolvedValue(false);
     expect((await signInAfter({})).status).toBe(403);
     expect(createCustomToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { says: yes, status: 200 },
+    { says: no, status: 401 },
+  ])("asks a contract wallet on Base and nowhere else: $status", async ({ says, status }) => {
+    const { nonce } = await ask();
+    onBase = () => ({ result: says });
+    expect((await signIn(nonce, `0x${"ab".repeat(96)}`)).status).toBe(status);
+    expect([...called]).toEqual(["https://mainnet.base.org"]);
+  });
+
+  it("calls no address that a wallet's contract chooses", async () => {
+    const { nonce } = await ask();
+    const contract = `0x${"c0de".repeat(10)}` as const;
+    // An ERC-8010 signature: the account is run by a contract, which is asked at the account's own address.
+    const { r, s, yParity } = await account.signAuthorization({ address: contract, chainId: 8453, nonce: 0 });
+    const run = encodeAbiParameters(parseAbiParameters("(uint256, address, uint256, uint8, uint256, uint256), address, bytes"), [
+      [BigInt(8453), contract, BigInt(0), yParity!, BigInt(r), BigInt(s)],
+      account.address,
+      "0x",
+    ]);
+    const signature = concat([`0x${"ab".repeat(65)}`, run, numberToHex(size(run), { size: 32 }), `0x${"8010".repeat(16)}`]);
+    // The contract answers "ask there and come back" (ERC-3668).
+    const lookup = encodeErrorResult({
+      abi: parseAbi(["error OffchainLookup(address sender, string[] urls, bytes callData, bytes4 callbackFunction, bytes extraData)"]),
+      args: [account.address, ["http://10.0.0.1/{data}", "http://10.0.0.1/"], "0x", "0x00000000", "0x"],
+    });
+    onBase = (method) => (method === "eth_getCode" ? { result: `0xef0100${contract.slice(2)}` } : reverted(lookup));
+
+    expect((await signIn(nonce, signature)).status).toBe(401);
+    expect([...called]).toEqual(["https://mainnet.base.org"]);
   });
 
   it("limits attempts from one address", async () => {
