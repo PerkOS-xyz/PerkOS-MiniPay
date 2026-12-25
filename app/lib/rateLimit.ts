@@ -22,9 +22,16 @@ export function rateLimited(key: string, max: number, windowMs: number): boolean
   return b.count > max;
 }
 
-/** Best-effort client IP behind Caddy (X-Forwarded-For), else a fallback. */
+/**
+ * Best-effort client IP behind Caddy (X-Forwarded-For), else a fallback.
+ *
+ * Caddy sends it as `host:port`. The port is new on every connection, so it is
+ * removed here: with it, each connection would have a limit of its own.
+ */
 export function clientIp(req: Request): string {
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0]!.trim();
-  return req.headers.get("x-real-ip") || "unknown";
+  const raw =
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip")?.trim() || "unknown";
+  const ipv6 = /^\[([^\]]+)\]/.exec(raw);
+  if (ipv6) return ipv6[1]!;
+  return /^[^:]+:\d+$/.test(raw) ? raw.slice(0, raw.indexOf(":")) : raw;
 }

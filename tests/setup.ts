@@ -26,7 +26,7 @@ const localStorageMock: Storage = {
   },
 };
 
-Object.defineProperty(window, "localStorage", {
+Object.defineProperty(globalThis, "localStorage", {
   configurable: true,
   value: localStorageMock,
 });
